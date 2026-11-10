@@ -486,6 +486,34 @@ router.get("/inventory/:zone_id", async (req, res) => {
             medicineInventory.batches.push(batch);
         }
 
+        const latestAllocations = await FABAllocation.aggregate([
+            {
+                $match: {
+                    zone_id: Number(zoneId),
+                },
+            },
+            {
+                $sort: {
+                    allocated_at: -1,
+                },
+            },
+            {
+                $group: {
+                    _id: "$medicine_id",
+                    last_replacement_date: {
+                        $first: "$allocated_at",
+                    },
+                },
+            },
+        ]);
+
+        const latestAllocationMap = new Map(
+            latestAllocations.map((item) => [
+                item._id,
+                item.last_replacement_date,
+            ]),
+        );
+
         // --------------------------------------------------
         // 5. Combine template + actual inventory
         // --------------------------------------------------
@@ -503,15 +531,18 @@ router.get("/inventory/:zone_id", async (req, res) => {
 
             const remainingQuantity = requiredQuantity - currentQuantity;
 
-            let status = "FULL";
+            let status;
 
             if (currentQuantity === 0) {
-                status = "EMPTY";
-            } else if (remainingQuantity > 0) {
-                status = "SHORT";
-            } else if (remainingQuantity < 0) {
-                status = "OVERSTOCK";
+                status = "NOT_RESTOCKED";
+            } else if (currentQuantity >= requiredQuantity) {
+                status = "FULLY_RESTOCKED";
+            } else {
+                status = "PARTIALLY_RESTOCKED";
             }
+
+            const last_replacement_date =
+                latestAllocationMap.get(templateItem.medicine_id) || null;
 
             inventory.push({
                 template_item_id: templateItem._id,
@@ -520,6 +551,7 @@ router.get("/inventory/:zone_id", async (req, res) => {
                 current_quantity: currentQuantity,
                 remaining_quantity: remainingQuantity,
                 status,
+                last_replacement_date,
                 medicine_name:
                     medicineMap.get(templateItem.medicine_id)
                         ?.drug_name_and_dose || "Unknown Medicine",
@@ -1139,18 +1171,18 @@ router.post("/save-inventory", async (req, res) => {
             changes,
             reason = "Inventory consumption",
             consumed_by = "Unknown",
-            allocated_by = "Unknown"
+            allocated_by = "Unknown",
         } = req.body;
 
         if (!Number.isInteger(Number(zone_id))) {
             return res.status(400).json({
-                message: "zone_id must be a valid number"
+                message: "zone_id must be a valid number",
             });
         }
 
         if (!Array.isArray(changes) || changes.length === 0) {
             return res.status(400).json({
-                message: "changes must be a non-empty array"
+                message: "changes must be a non-empty array",
             });
         }
 
@@ -1170,24 +1202,22 @@ router.post("/save-inventory", async (req, res) => {
                 allocationQuantity < 0
             ) {
                 return res.status(400).json({
-                    message: "Invalid medicine or quantity in changes"
+                    message: "Invalid medicine or quantity in changes",
                 });
             }
 
             validatedChanges.push({
                 medicine_id: medicineId,
                 consumed_quantity: consumedQuantity,
-                allocation_quantity: allocationQuantity
+                allocation_quantity: allocationQuantity,
             });
         }
 
-        const medicineIds = validatedChanges.map(
-            item => item.medicine_id
-        );
+        const medicineIds = validatedChanges.map((item) => item.medicine_id);
 
         if (new Set(medicineIds).size !== medicineIds.length) {
             return res.status(400).json({
-                message: "Duplicate medicine entries are not allowed"
+                message: "Duplicate medicine entries are not allowed",
             });
         }
 
@@ -1195,29 +1225,29 @@ router.post("/save-inventory", async (req, res) => {
 
         if (!zone) {
             return res.status(404).json({
-                message: "FAB/Zone not found"
+                message: "FAB/Zone not found",
             });
         }
 
         const visit = await FABVisit.findOne({
             zone_id: zoneId,
-            status: "OPEN"
+            status: "OPEN",
         });
 
         if (!visit) {
             return res.status(400).json({
-                message: "No open visit found for this FAB"
+                message: "No open visit found for this FAB",
             });
         }
 
         for (const item of validatedChanges) {
             const medicine = await Medicines.findOne({
-                id: item.medicine_id
+                id: item.medicine_id,
             });
 
             if (!medicine) {
                 return res.status(404).json({
-                    message: `Medicine ${item.medicine_id} not found`
+                    message: `Medicine ${item.medicine_id} not found`,
                 });
             }
         }
@@ -1235,17 +1265,17 @@ router.post("/save-inventory", async (req, res) => {
             const inventoryBatches = await FABInventoryBatch.find({
                 zone_id: zoneId,
                 medicine_id: medicineId,
-                quantity: { $gt: 0 }
+                quantity: { $gt: 0 },
             }).session(session);
 
             const totalFABStock = inventoryBatches.reduce(
                 (total, batch) => total + batch.quantity,
-                0
+                0,
             );
 
             if (consumptionQuantity > totalFABStock) {
                 throw new Error(
-                    `Insufficient FAB stock for medicine ${medicineId}. Available: ${totalFABStock}, requested: ${consumptionQuantity}`
+                    `Insufficient FAB stock for medicine ${medicineId}. Available: ${totalFABStock}, requested: ${consumptionQuantity}`,
                 );
             }
 
@@ -1253,17 +1283,17 @@ router.post("/save-inventory", async (req, res) => {
             const centralStockBatches = await Stock.find({
                 medicine_id: medicineId,
                 units: { $gt: 0 },
-                is_expired: false
+                is_expired: false,
             }).session(session);
 
             const totalCentralStock = centralStockBatches.reduce(
                 (total, stock) => total + stock.units,
-                0
+                0,
             );
 
             if (allocationQuantity > totalCentralStock) {
                 throw new Error(
-                    `Insufficient central stock for medicine ${medicineId}. Available: ${totalCentralStock}, requested: ${allocationQuantity}`
+                    `Insufficient central stock for medicine ${medicineId}. Available: ${totalCentralStock}, requested: ${allocationQuantity}`,
                 );
             }
 
@@ -1279,8 +1309,9 @@ router.post("/save-inventory", async (req, res) => {
                     if (difference !== 0) return difference;
                 }
 
-                return new Date(a.received_at || 0) -
-                    new Date(b.received_at || 0);
+                return (
+                    new Date(a.received_at || 0) - new Date(b.received_at || 0)
+                );
             });
 
             let remainingToConsume = consumptionQuantity;
@@ -1289,15 +1320,12 @@ router.post("/save-inventory", async (req, res) => {
                 if (remainingToConsume <= 0) break;
 
                 const batch = await FABInventoryBatch.findById(
-                    batchData._id
+                    batchData._id,
                 ).session(session);
 
                 if (!batch || batch.quantity <= 0) continue;
 
-                const quantity = Math.min(
-                    batch.quantity,
-                    remainingToConsume
-                );
+                const quantity = Math.min(batch.quantity, remainingToConsume);
 
                 batch.quantity -= quantity;
                 await batch.save({ session });
@@ -1314,7 +1342,7 @@ router.post("/save-inventory", async (req, res) => {
                     per_unit_cost: batch.per_unit_cost || 0,
                     reason,
                     consumed_by,
-                    consumed_at: new Date()
+                    consumed_at: new Date(),
                 });
 
                 await consumption.save({ session });
@@ -1334,8 +1362,10 @@ router.post("/save-inventory", async (req, res) => {
                     if (difference !== 0) return difference;
                 }
 
-                return new Date(a.procurement_date || 0) -
-                    new Date(b.procurement_date || 0);
+                return (
+                    new Date(a.procurement_date || 0) -
+                    new Date(b.procurement_date || 0)
+                );
             });
 
             let remainingToAllocate = allocationQuantity;
@@ -1343,10 +1373,7 @@ router.post("/save-inventory", async (req, res) => {
             for (const stock of centralStockBatches) {
                 if (remainingToAllocate <= 0) break;
 
-                const quantity = Math.min(
-                    stock.units,
-                    remainingToAllocate
-                );
+                const quantity = Math.min(stock.units, remainingToAllocate);
 
                 stock.units -= quantity;
                 await stock.save({ session });
@@ -1361,7 +1388,7 @@ router.post("/save-inventory", async (req, res) => {
                     quantity,
                     expiry_date: stock.expiry_date || null,
                     per_unit_cost: stock.per_unit_cost || 0,
-                    received_at: new Date()
+                    received_at: new Date(),
                 });
 
                 await inventoryBatch.save({ session });
@@ -1377,7 +1404,7 @@ router.post("/save-inventory", async (req, res) => {
                     expiry_date: stock.expiry_date || null,
                     per_unit_cost: stock.per_unit_cost || 0,
                     allocated_by,
-                    allocated_at: new Date()
+                    allocated_at: new Date(),
                 });
 
                 await allocation.save({ session });
@@ -1389,7 +1416,7 @@ router.post("/save-inventory", async (req, res) => {
                 medicine_id: medicineId,
                 consumed_quantity: consumptionQuantity,
                 allocated_quantity: allocationQuantity,
-                status: "SUCCESS"
+                status: "SUCCESS",
             });
         }
 
@@ -1397,9 +1424,8 @@ router.post("/save-inventory", async (req, res) => {
 
         return res.status(201).json({
             message: "FAB inventory changes saved successfully",
-            results
+            results,
         });
-
     } catch (error) {
         if (session.inTransaction()) {
             await session.abortTransaction();
@@ -1408,9 +1434,8 @@ router.post("/save-inventory", async (req, res) => {
         console.error("FAB inventory save error:", error);
 
         return res.status(400).json({
-            message: error.message || "Failed to save FAB inventory changes"
+            message: error.message || "Failed to save FAB inventory changes",
         });
-
     } finally {
         await session.endSession();
     }
@@ -1489,9 +1514,7 @@ router.post("/reconcile", async (req, res) => {
         }
 
         // Prevent duplicate medicine entries in one request.
-        const medicineIds = validatedCounts.map(
-            (item) => item.medicine_id
-        );
+        const medicineIds = validatedCounts.map((item) => item.medicine_id);
 
         if (new Set(medicineIds).size !== medicineIds.length) {
             return res.status(400).json({
@@ -1562,12 +1585,11 @@ router.post("/reconcile", async (req, res) => {
                 zone_id: zoneId,
                 medicine_id: medicineId,
                 quantity: { $gt: 0 },
-            })
-                .session(session);
+            }).session(session);
 
             const currentQuantity = inventoryBatches.reduce(
                 (total, batch) => total + batch.quantity,
-                0
+                0,
             );
 
             // --------------------------------------------------
@@ -1590,8 +1612,7 @@ router.post("/reconcile", async (req, res) => {
             // 7. Consume the difference using FEFO
             // --------------------------------------------------
 
-            const consumptionQuantity =
-                currentQuantity - countedQuantity;
+            const consumptionQuantity = currentQuantity - countedQuantity;
 
             if (consumptionQuantity > 0) {
                 // Dated batches first, earliest expiry first.
@@ -1605,8 +1626,7 @@ router.post("/reconcile", async (req, res) => {
                         new Date(a.expiry_date) - new Date(b.expiry_date) !== 0
                     ) {
                         return (
-                            new Date(a.expiry_date) -
-                            new Date(b.expiry_date)
+                            new Date(a.expiry_date) - new Date(b.expiry_date)
                         );
                     }
 
@@ -1622,14 +1642,14 @@ router.post("/reconcile", async (req, res) => {
                     if (remainingToConsume <= 0) break;
 
                     const batch = await FABInventoryBatch.findById(
-                        batchData._id
+                        batchData._id,
                     ).session(session);
 
                     if (!batch || batch.quantity <= 0) continue;
 
                     const quantityFromBatch = Math.min(
                         batch.quantity,
-                        remainingToConsume
+                        remainingToConsume,
                     );
 
                     batch.quantity -= quantityFromBatch;
@@ -1658,7 +1678,7 @@ router.post("/reconcile", async (req, res) => {
 
                 if (remainingToConsume > 0) {
                     throw new Error(
-                        `Unable to consume the full difference for medicine ${medicineId}`
+                        `Unable to consume the full difference for medicine ${medicineId}`,
                     );
                 }
             }
@@ -1684,8 +1704,7 @@ router.post("/reconcile", async (req, res) => {
                         new Date(a.expiry_date) - new Date(b.expiry_date) !== 0
                     ) {
                         return (
-                            new Date(a.expiry_date) -
-                            new Date(b.expiry_date)
+                            new Date(a.expiry_date) - new Date(b.expiry_date)
                         );
                     }
 
@@ -1697,12 +1716,12 @@ router.post("/reconcile", async (req, res) => {
 
                 const totalCentralStock = centralStockBatches.reduce(
                     (total, stock) => total + stock.units,
-                    0
+                    0,
                 );
 
                 if (totalCentralStock < allocationQuantity) {
                     throw new Error(
-                        `Insufficient central stock for medicine ${medicineId}. Available: ${totalCentralStock}, requested: ${allocationQuantity}`
+                        `Insufficient central stock for medicine ${medicineId}. Available: ${totalCentralStock}, requested: ${allocationQuantity}`,
                     );
                 }
 
@@ -1713,7 +1732,7 @@ router.post("/reconcile", async (req, res) => {
 
                     const quantityFromStock = Math.min(
                         stock.units,
-                        remainingToAllocate
+                        remainingToAllocate,
                     );
 
                     stock.units -= quantityFromStock;
@@ -1767,8 +1786,7 @@ router.post("/reconcile", async (req, res) => {
                 counted_quantity: countedQuantity,
                 consumed_quantity: consumptionQuantity,
                 allocated_quantity: allocationQuantity,
-                final_quantity:
-                    countedQuantity + allocationQuantity,
+                final_quantity: countedQuantity + allocationQuantity,
                 status: "SUCCESS",
             });
         }
@@ -1780,8 +1798,7 @@ router.post("/reconcile", async (req, res) => {
         await session.commitTransaction();
 
         const skippedCount = results.filter(
-            (item) =>
-                item.status === "SKIPPED_PHYSICAL_GREATER_THAN_SYSTEM"
+            (item) => item.status === "SKIPPED_PHYSICAL_GREATER_THAN_SYSTEM",
         ).length;
 
         return res.status(201).json({
@@ -1793,7 +1810,6 @@ router.post("/reconcile", async (req, res) => {
             skipped_medicines: skippedCount,
             results,
         });
-
     } catch (error) {
         if (session.inTransaction()) {
             await session.abortTransaction();
@@ -1802,7 +1818,6 @@ router.post("/reconcile", async (req, res) => {
         return res.status(400).json({
             message: error.message || "Failed to reconcile FAB inventory",
         });
-
     } finally {
         await session.endSession();
     }
