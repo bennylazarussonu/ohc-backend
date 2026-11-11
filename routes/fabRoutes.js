@@ -318,7 +318,7 @@ router.get("/visit/history/:zone_id", async (req, res) => {
     try {
         const zoneId = Number(req.params.zone_id);
 
-        if (Number.isNaN(zoneId)) {
+        if (!Number.isInteger(zoneId)) {
             return res.status(400).json({
                 message: "zone_id must be a valid number",
             });
@@ -332,17 +332,82 @@ router.get("/visit/history/:zone_id", async (req, res) => {
             });
         }
 
+        // Get all visits for this zone
         const visits = await FABVisit.find({
             zone_id: zoneId,
         })
             .sort({ started_at: -1 })
             .lean();
 
+        // Attach operations to each visit
+        const visitsWithOperations = await Promise.all(
+            visits.map(async (visit) => {
+                const [allocations, consumptions] = await Promise.all([
+                    FABAllocation.find({
+                        visit_id: visit._id,
+                    }).lean(),
+
+                    FABConsumption.find({
+                        visit_id: visit._id,
+                    }).lean(),
+                ]);
+
+                // Format allocations
+                const allocationOperations = allocations.map((item) => ({
+                    _id: item._id,
+                    operation_type: "ALLOCATION",
+                    operation: "Stock Allocated",
+                    medicine_id: item.medicine_id,
+                    item_name: item.item_name,
+                    brand: item.brand,
+                    quantity: item.quantity,
+                    performed_by: item.allocated_by,
+                    performed_at: item.allocated_at,
+                    reason: "Allocated from central stock",
+                    expiry_date: item.expiry_date,
+                }));
+
+                // Format consumptions
+                const consumptionOperations = consumptions.map((item) => ({
+                    _id: item._id,
+                    operation_type: "CONSUMPTION",
+                    operation:
+                        item.reason === "Physical stock count"
+                            ? "Stock Reconciliation"
+                            : "Medicine Consumed",
+                    medicine_id: item.medicine_id,
+                    item_name: item.item_name,
+                    brand: item.brand,
+                    quantity: item.quantity,
+                    performed_by: item.consumed_by,
+                    performed_at: item.consumed_at,
+                    reason: item.reason,
+                    expiry_date: item.expiry_date,
+                }));
+
+                // Combine and sort operations by date
+                const operations = [
+                    ...allocationOperations,
+                    ...consumptionOperations,
+                ].sort(
+                    (a, b) =>
+                        new Date(b.performed_at) -
+                        new Date(a.performed_at)
+                );
+
+                return {
+                    ...visit,
+                    operations,
+                };
+            })
+        );
+
         return res.json({
             zone_id: zoneId,
             zone_name: zone.zone_name,
-            visits,
+            visits: visitsWithOperations,
         });
+
     } catch (error) {
         console.error("Get FAB visit history error:", error);
 
