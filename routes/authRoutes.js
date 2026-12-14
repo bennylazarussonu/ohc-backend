@@ -26,6 +26,8 @@ router.post("/login", async (req, res) => {
     { expiresIn: "1d" }
   );
 
+  console.log(token);
+
   res.json({
     token,
     user: {

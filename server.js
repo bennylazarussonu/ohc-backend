@@ -25,6 +25,8 @@ import zoneRoutes from "./routes/zoneRoutes.js";
 import startExpiryCron from './jobs/expireMedicine.js';
 import medicineExpiryRoutes from './routes/medicineExpiryRoutes.js';
 import fabRoutes from './routes/fabRoutes.js';
+import attendanceRoutes from "./routes/attendanceRoutes.js";
+import attendanceRosterRoutes from "./routes/attendanceRosterRoutes.js";
 
 import dotenv from 'dotenv';
 dotenv.config();
@@ -54,6 +56,8 @@ app.use("/api/malaria", malariaRoutes);
 app.use("/api/fab/zones", zoneRoutes);
 app.use("/api/medicine-expiry", medicineExpiryRoutes);
 app.use("/api/fab/", fabRoutes);
+app.use("/api/attendance", attendanceRoutes);
+app.use("/api/attendance/roster", attendanceRosterRoutes);
 
 
 app.get("/", (request, response) => {
