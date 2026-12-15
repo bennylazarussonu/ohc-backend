@@ -24,6 +24,7 @@ const opdSchema = new mongoose.Schema({
       role: { type: String },
       userId: { type: String },
     },
+    declaration: {type: String },
     status: { type: String, enum: ["For Consultation", "Finished"]}
 });
 
